@@ -14,6 +14,8 @@ export interface PiKVMConfig {
   password: string;
   verifySsl?: boolean;
   defaultKeymap?: string;
+  /** Lifetime in seconds of a session started by login(); 0 leaves it to kvmd's own limit */
+  sessionExpire?: number;
 }
 
 export interface TypeOptions {
@@ -98,11 +100,16 @@ export class PiKVMClient {
   private static readonly STREAM_OPEN_TIMEOUT_MS = 10_000;
   private static readonly STREAM_ONLINE_POLLS = 40;
   private static readonly STREAM_ONLINE_POLL_MS = 250;
+  // Session token from /api/auth/login. With 2FA enabled, kvmd expects the current TOTP
+  // code appended to the password, so the static header credentials stop working; the
+  // user supplies a code once and the token authenticates every request after that.
+  private authToken: string | null = null;
 
   constructor(config: PiKVMConfig) {
     this.config = {
       verifySsl: false,
       defaultKeymap: 'en-us',
+      sessionExpire: 0,
       ...config,
     };
 
@@ -156,10 +163,7 @@ export class PiKVMClient {
       const url = new URL('/api/ws?stream=1', this.config.host);
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(url, {
-        headers: {
-          'X-KVMD-User': this.config.username,
-          'X-KVMD-Passwd': this.config.password,
-        },
+        headers: this.authHeaders(),
         dispatcher: this.dispatcher,
       });
       this.streamWs = ws;
@@ -205,6 +209,61 @@ export class PiKVMClient {
   }
 
   /**
+   * Credentials for a request: the session cookie after login(), else the configured
+   * username and password.
+   */
+  private authHeaders(): Record<string, string> {
+    if (this.authToken) {
+      return { Cookie: `auth_token=${this.authToken}` };
+    }
+    return {
+      'X-KVMD-User': this.config.username,
+      'X-KVMD-Passwd': this.config.password,
+    };
+  }
+
+  /**
+   * Start a session on a PiKVM with 2FA enabled: send the configured password followed by
+   * the current TOTP code to /api/auth/login and keep the returned auth_token.
+   *
+   * There is deliberately no logout: kvmd's /api/auth/logout ends every session of the
+   * user, including their web UI login. The token lives only in this process; set
+   * sessionExpire to bound its lifetime on the PiKVM.
+   */
+  async login(totpCode: string): Promise<void> {
+    if (!/^\d{6}$/.test(totpCode)) {
+      throw new Error('The 2FA code must be 6 digits');
+    }
+    const form = new URLSearchParams({
+      user: this.config.username,
+      passwd: this.config.password + totpCode,
+    });
+    if (this.config.sessionExpire > 0) {
+      form.set('expire', String(this.config.sessionExpire));
+    }
+    const response = await fetch(new URL('/api/auth/login', this.config.host).toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      dispatcher: this.dispatcher,
+    });
+    await response.text();
+    if (!response.ok) {
+      throw new Error(
+        `PiKVM login failed (HTTP ${response.status}): the code is wrong or expired, or the password is wrong`,
+      );
+    }
+    const token = response.headers.getSetCookie()
+      .map((cookie) => /^auth_token=([^;]+)/.exec(cookie)?.[1])
+      .find((value): value is string => Boolean(value));
+    if (!token) {
+      throw new Error('PiKVM accepted the login but returned no auth_token cookie (is authentication disabled?)');
+    }
+    this.authToken = token;
+    this.closeStream(); // reopened with the new session on next use
+  }
+
+  /**
    * Make an authenticated request to the PiKVM API
    */
   private async request<T = unknown>(
@@ -215,10 +274,7 @@ export class PiKVMClient {
   ): Promise<T> {
     const url = new URL(`/api${path}`, this.config.host);
 
-    const headers: Record<string, string> = {
-      'X-KVMD-User': this.config.username,
-      'X-KVMD-Passwd': this.config.password,
-    };
+    const headers = this.authHeaders();
 
     if (body !== undefined) {
       if (contentType) {
@@ -236,6 +292,17 @@ export class PiKVMClient {
       body: body ? (typeof body === 'object' ? JSON.stringify(body) : body) : undefined,
       dispatcher: this.dispatcher,
     });
+
+    // kvmd: 401 = no credentials, 403 = wrong credentials or an unknown/expired session
+    if (response.status === 401 || response.status === 403) {
+      await response.text();
+      const hadSession = this.authToken !== null;
+      this.authToken = null;
+      this.closeStream();
+      throw new Error(hadSession
+        ? `PiKVM session expired (HTTP ${response.status}). Ask the user for a current 2FA code and call pikvm_login again.`
+        : `PiKVM rejected the credentials (HTTP ${response.status}). If 2FA is enabled on the PiKVM, ask the user for a current 2FA code and call pikvm_login.`);
+    }
 
     if (!response.ok) {
       const errorText = await response.text();
